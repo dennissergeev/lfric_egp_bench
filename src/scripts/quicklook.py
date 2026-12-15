@@ -7,7 +7,8 @@ pressure level and shown as a four-panel summary:
 
 - `z-y`: time and zonal mean cross-section;
 - `t-z`: zonal mean at the equator, in time;
-- `y-x`: time mean map at the target pressure, with streamlines;
+- `y-x`: time mean map at the target pressure, with streamlines, in a cartopy
+  projection (`--proj`, Equal Earth by default);
 - `t-y`: zonal mean at the target pressure, in time.
 
 Examples
@@ -28,6 +29,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+import cartopy.crs as ccrs
 import click
 import dask.array as da
 import iris
@@ -43,7 +45,7 @@ from aeolus.coord import (
 )
 from aeolus.lfric import load_lfric_raw
 from aeolus.model import lfric
-from aeolus.plot import capitalise, figsave, stream, subplot_label_generator
+from aeolus.plot import capitalise, figsave, subplot_label_generator
 from common import (
     CMAPS,
     EXPERIMENTS,
@@ -51,15 +53,25 @@ from common import (
     KW_REF_LINE,
     LAT_TICKS,
     LATLON_GLOB,
-    LON_TICKS,
+    N_DAYS_MEAN,
     PA_TO_BAR,
+    fill_slot_with_map,
     interp_to_levels_of,
     lfric_callback_uniform_height,
+    plot_on_map,
     setup_latitude_axis,
-    setup_longitude_axis,
+    setup_map,
     setup_pressure_axis,
+    stream_on_map,
 )
 
+# Map projections of the y-x panel
+PROJECTIONS = {
+    "equalearth": ccrs.EqualEarth,
+    "robinson": ccrs.Robinson,
+    "mollweide": ccrs.Mollweide,
+    "platecarree": ccrs.PlateCarree,
+}
 # Colour map of diagnostics without an entry in `common.CMAPS`
 DEFAULT_CMAP = "RdBu_r"
 # Panels that can show contours of the superrotation index
@@ -88,6 +100,7 @@ class PlotOpts:
     vmax: float | None
     vcenter: float
     do_stream: bool
+    proj: str
     linear_pressure: bool
     superrot_panels: tuple[str, ...]
     superrot_levels: tuple[float, ...]
@@ -222,6 +235,7 @@ def plot_quicklook(dset, exp_key, opts):
     axd = fig.subplot_mosaic(
         [["z-y", "t-z", "cbar"], ["y-x", "t-y", "cbar"]],
         gridspec_kw={"width_ratios": [1, 1, 0.02]},
+        per_subplot_kw={"y-x": {"projection": PROJECTIONS[opts.proj]()}},
     )
 
     iletters = subplot_label_generator()
@@ -273,27 +287,29 @@ def plot_quicklook(dset, exp_key, opts):
     ax.set_title(
         f"{opts.n_days_mean:.0f}-day mean, {target_bar:>5.2f} bar",
     )
-    setup_latitude_axis(ax)
-    ax.set_yticks(LAT_TICKS)
-    setup_longitude_axis(ax, pm180=True)
-    ax.set_xticks(LON_TICKS)
-    if exp.substellar_lon % 360:
-        ax.set_xlabel("Longitude from substellar point [deg]")
-    im = getattr(ax, opts.method_plt)(
+    setup_map(
+        ax,
+        "Longitude from substellar point [deg]"
+        if exp.substellar_lon % 360
+        else "Longitude [deg]",
+    )
+    im = plot_on_map(
+        ax,
         lons,
         lats,
         last_n_day_mean(var_plev, opts.n_days_mean).data,  # type: ignore
+        method=opts.method_plt,
         **kw_plt,
     )
     if opts.do_stream:
-        stream(
+        stream_on_map(
+            ax,
             last_n_day_mean(u_plev, opts.n_days_mean),  # type: ignore
             last_n_day_mean(v_plev, opts.n_days_mean),  # type: ignore
             color="k",
             density=0.75,
             arrowsize=0.5,
             linewidth=0.5,
-            ax=ax,
         )
 
     ax = axd["t-y"]
@@ -316,6 +332,7 @@ def plot_quicklook(dset, exp_key, opts):
             f"{capitalise(var.name())} [{var.units}]",
         ])
     )
+    fill_slot_with_map(axd["y-x"], ax_above=axd["z-y"], ax_right=axd["t-y"])
     return fig
 
 
@@ -357,7 +374,7 @@ def plot_quicklook(dset, exp_key, opts):
     "-n",
     "--n-days-mean",
     type=float,
-    default=200.0,
+    default=N_DAYS_MEAN,
     help="Length of the averaging period at the end of the run [days].",
 )
 @click.option(
@@ -404,6 +421,12 @@ def plot_quicklook(dset, exp_key, opts):
     "do_stream",
     default=True,
     help="Overlay streamlines on the y-x panel.",
+)
+@click.option(
+    "--proj",
+    type=click.Choice(sorted(PROJECTIONS)),
+    default="equalearth",
+    help="Map projection of the y-x panel.",
 )
 @click.option(
     "--linear-pressure/--log-pressure",

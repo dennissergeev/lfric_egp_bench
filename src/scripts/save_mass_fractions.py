@@ -2,12 +2,18 @@
 Extract the chemical species mass fractions from LFRic output of an HD 209458b run.
 
 The lat-lon diagnostic files (`lfric_diag_latlon*.nc`) of a simulation in
-`src/data/lfric/hd209/<label>/` are loaded and every `mass_fraction_of_*`
+`src/data/lfric/<group>/<label>/` are loaded and every `mass_fraction_of_*`
 cube, together with `air_pressure` and `air_temperature`, is concatenated in
 time and saved to a single netCDF file with global attributes describing the
 experiment::
 
-    src/data/lfric/hd209/<label>/<exp_key>_mass_fractions.nc
+    src/data/lfric/<group>/<label>/<exp_key>_mass_fractions.nc
+
+With `--native` the native cubed-sphere files (`lfric_diag_native*.nc`) are
+used instead.  These are UGRID files, which `iris` loads as cubes on a mesh;
+the mesh is kept as it is and written to the output file, named::
+
+    src/data/lfric/<group>/<label>/<exp_key>_mass_fractions_native.nc
 
 Only these variables are read from disk, so the other
 diagnostics in the same files cost nothing.  The `full_levels` coordinate is
@@ -26,6 +32,10 @@ Process all HD 209458b experiments, compressing the output::
 Use only the last 20 files (i.e. the end of the run)::
 
     python save_mass_fractions.py -e hd209_base_c48 -n -20
+
+Extract the mass fractions on the native cubed-sphere mesh::
+
+    python save_mass_fractions.py -e hd209_base_c48 --native
 """
 
 import warnings
@@ -37,7 +47,7 @@ import iris
 import paths
 from aeolus.lfric import clean_attrs
 from common import (
-    EXPERIMENTS,
+    ALL_HD209_EXPERIMENTS,
     LATLON_GLOB,
     chain_callbacks,
     exp_global_attrs,
@@ -49,16 +59,18 @@ OUT_SUFFIX = "mass_fractions"
 NAME_PREFIX = "mass_fraction_of_"
 # Thermodynamic fields saved alongside the mass fractions
 EXTRA_NAMES = ("air_pressure", "air_temperature")
-HD209_EXPERIMENTS = sorted(k for k, v in EXPERIMENTS.items() if v.group == GROUP)
+HD209_KEYS = sorted(ALL_HD209_EXPERIMENTS.keys())
+# Diagnostic files on the native cubed-sphere mesh (UGRID)
+NATIVE_GLOB = "lfric_diag_native*.nc"
 
 
 def input_files(exp_key, file_glob=LATLON_GLOB, n_files=None):
-    """Lat-lon diagnostic files of one experiment, in date order.
+    """Diagnostic files of one experiment, in date order.
 
     A positive `n_files` keeps the first `n_files` files, a negative one the
     last `abs(n_files)` files.
     """
-    exp = EXPERIMENTS[exp_key]
+    exp = ALL_HD209_EXPERIMENTS[exp_key]
     exp_dir = paths.data_work / "lfric" / exp.group / exp.label
     files = sorted(exp_dir.glob(file_glob))
     if not files:
@@ -76,7 +88,7 @@ def is_mass_fraction(cube):
 
 def load_mass_fractions(exp_key, files):
     """Load and concatenate in time the mass fractions, pressure and temperature."""
-    exp = EXPERIMENTS[exp_key]
+    exp = ALL_HD209_EXPERIMENTS[exp_key]
     constraint = iris.Constraint(
         cube_func=lambda c: is_mass_fraction(c) or c.name() in EXTRA_NAMES
     )
@@ -102,9 +114,16 @@ def load_mass_fractions(exp_key, files):
     return iris.cube.CubeList(sorted(cubelist, key=lambda c: c.name()))  # type: ignore
 
 
+def is_native(cubelist):
+    """True if the cubes are on the native (cubed-sphere) mesh."""
+    return all(cube.mesh is not None for cube in cubelist)
+
+
 def global_attrs(exp_key, cubelist, files):
     """Global attributes of the output file."""
-    exp = EXPERIMENTS[exp_key]
+    exp = ALL_HD209_EXPERIMENTS[exp_key]
+    native = is_native(cubelist)
+    source = "native cubed-sphere mesh" if native else "lat-lon"
     species = [
         cube.name().removeprefix(NAME_PREFIX).removesuffix("_in_air")
         for cube in cubelist
@@ -119,9 +138,10 @@ def global_attrs(exp_key, cubelist, files):
             f"Mass fractions of {len(species)} species ({', '.join(species)})"
             f" from the LFRic simulation {exp_key!r} of the hot Jupiter"
             " HD 209458b, with air pressure and temperature, extracted from"
-            " the lat-lon diagnostic output."
+            f" the {source} diagnostic output."
         ),
         "planet": "HD 209458b",
+        "grid": "native" if native else "latlon",
         "species": " ".join(species),
         "time_coverage_start": f"{t_start}",
         "time_coverage_end": f"{t_end}",
@@ -133,16 +153,24 @@ def global_attrs(exp_key, cubelist, files):
     return attrs
 
 
-def save_experiment(exp_key, file_glob, n_files, outdir, overwrite, zlib):
+def save_experiment(exp_key, file_glob, n_files, outdir, overwrite, zlib, native):
     """Extract and save the mass fractions of one experiment."""
-    exp = EXPERIMENTS[exp_key]
+    exp = ALL_HD209_EXPERIMENTS[exp_key]
+    if file_glob is None:
+        file_glob = NATIVE_GLOB if native else LATLON_GLOB
     outdir = outdir or (paths.data_work / "lfric" / exp.group / exp.label)
-    fname_out = outdir / f"{exp_key}_{OUT_SUFFIX}.nc"
+    suffix = f"{OUT_SUFFIX}_native" if native else OUT_SUFFIX
+    fname_out = outdir / f"{exp_key}_{suffix}.nc"
     if fname_out.is_file() and not overwrite:
         click.echo(f"Skipping (exists): {fname_out}")
         return
     files = input_files(exp_key, file_glob, n_files)
     cubelist = load_mass_fractions(exp_key, files)
+    if is_native(cubelist) != native:
+        grid = "native-mesh" if is_native(cubelist) else "lat-lon"
+        hint = "drop --native" if native else "add --native"
+        msg = f"{file_glob!r} matched {grid} files of {exp_key}; {hint}."
+        raise click.ClickException(msg)
     attrs = global_attrs(exp_key, cubelist, files)
     for cube in cubelist:
         # XIOS boilerplate that the new global attributes replace
@@ -163,7 +191,7 @@ def save_experiment(exp_key, file_glob, n_files, outdir, overwrite, zlib):
     "-e",
     "--exp",
     "exp_keys",
-    type=click.Choice(HD209_EXPERIMENTS),
+    type=click.Choice(HD209_KEYS),
     multiple=True,
     help="Experiment key; repeatable.",
 )
@@ -171,10 +199,18 @@ def save_experiment(exp_key, file_glob, n_files, outdir, overwrite, zlib):
     "--all", "all_exps", is_flag=True, help=f"Run for all experiments in {GROUP!r}."
 )
 @click.option(
+    "--native",
+    is_flag=True,
+    help=f"Use the native cubed-sphere mesh files ({NATIVE_GLOB}).",
+)
+@click.option(
     "--glob",
     "file_glob",
-    default=LATLON_GLOB,
-    help="Glob for the input files within the experiment directory.",
+    default=None,
+    help=(
+        "Glob for the input files within the experiment directory."
+        f"  [default: {LATLON_GLOB}, or {NATIVE_GLOB} with --native]"
+    ),
 )
 @click.option(
     "-n",
@@ -210,8 +246,9 @@ def main(exp_keys, all_exps, **kwargs):
       save_mass_fractions.py -e hd209_base_c48 -e hd209_int_flux_zero --zlib
       save_mass_fractions.py --all -o /scratch/mass_fractions
       save_mass_fractions.py -e hd209_base_c48 -n -20
+      save_mass_fractions.py -e hd209_base_c48 --native
     """
-    all_exp_keys = dict.fromkeys(HD209_EXPERIMENTS if all_exps else exp_keys)
+    all_exp_keys = dict.fromkeys(ALL_HD209_EXPERIMENTS if all_exps else exp_keys)
     if not all_exp_keys:
         msg = "Specify at least one experiment (-e) or --all."
         raise click.UsageError(msg)

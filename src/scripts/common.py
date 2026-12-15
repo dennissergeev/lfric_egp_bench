@@ -7,6 +7,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
+import cartopy.crs as ccrs
 import f90nml
 import iris
 import matplotlib.colors as mcol
@@ -23,6 +24,8 @@ from aeolus.lfric import (
     load_lfric_raw,
 )
 from aeolus.model import lfric, um
+from cartopy.util import add_cyclic_point
+from cartopy.vector_transform import vector_scalar_to_grid
 from iris.coord_systems import GeogCS
 from iris.coords import AuxCoord, DimCoord
 from iris.cube import Cube
@@ -30,10 +33,17 @@ from iris.exceptions import CoordinateNotFoundError as CoNotFound
 from iris.experimental import stratify
 from iris.fileformats.pp import EARTH_RADIUS
 from iris.util import new_axis, promote_aux_coord_to_dim_coord
+from matplotlib.axes import Axes
+from matplotlib.layout_engine import PlaceHolderLayoutEngine
+from matplotlib.ticker import FuncFormatter
 
 PROJECT = "lfric_egp_bench"
 TIME_ORIGIN = "2000-01-01 00:00:00"
 PA_TO_BAR = 1e-5
+# Length of the averaging period at the end of the runs (days). The output is written
+# every 10 days.
+N_DAYS_MEAN = 200
+N_DAYS_MEAN_CUBED_SPHERE = 1  # near-snapshots of native output
 # Diagnostic files written by XIOS on the regular lat-lon grid
 LATLON_GLOB = "lfric_diag_latlon*.nc"
 # Levels of $\sigma_p=p/p_s$, close to the table A1 in Mayne et al. (2014)
@@ -206,7 +216,7 @@ EXPERIMENTS = {
     "dhj_c48_l66_s0p5_m90": replace(
         DHJ_BASE,
         group="dhj_s",
-        title=r"C48, x2 stretch @ -90$^\circ$",
+        title=r"C48, x2 stretch@$90^oW$",
         label="c48_s0p5_m90",
         stretch_factor=0.5,
         target_lon=-90,
@@ -215,7 +225,7 @@ EXPERIMENTS = {
     "dhj_c48_l66_s0p5_p90": replace(
         DHJ_BASE,
         group="dhj_s",
-        title=r"C48, x2 stretch @ +90$^\circ$",
+        title=r"C48, x2 stretch@$90^oE$",
         label="c48_s0p5_p90",
         stretch_factor=0.5,
         target_lon=90,
@@ -225,9 +235,12 @@ EXPERIMENTS = {
     # "hd209_dt30_nrad3": replace(HD209_BASE, label="dt30_nrad3", n_radstep=3),
     "hd209_base": replace(HD209_BASE),
     # "hd209_dt30_nrad5": replace(HD209_BASE, label="dt30_nrad5", n_radstep=5),
-    # "hd209_int_flux_zero": replace(
-    #     HD209_BASE, label="int_flux_zero", internal_flux=InternalFlux(value=0.0)
-    # ),
+    "hd209_t300k": replace(
+        HD209_BASE, label="t300k", internal_flux=InternalFlux(value=459.299727)
+    ),
+    "hd209_t500k": replace(
+        HD209_BASE, label="t500k", internal_flux=InternalFlux(value=3543.979375)
+    ),
     # "hd209_rand_t100k_nf20_tau1e5": replace(
     #     HD209_BASE,
     #     label="rand_t100k_nf20_tau1e5",
@@ -259,6 +272,7 @@ EXPERIMENTS = {
     # ),
     "hd209_rand_t100k_nf20_tau1e5_amp1e-2_sclht6": replace(
         HD209_BASE,
+        title="HD 209458b (Variable Internal Heat Flux)",
         group="hd209_rand",
         label="rand_t100k_nf20_tau1e5_amp1e-2_sclht6",
         internal_flux=InternalFlux(
@@ -365,9 +379,9 @@ GROUPS = {
             k for k, v in EXPERIMENTS.items() if v.group in ["hd209", "hd209_rand"]
         ],
     ),
-    "hd209": Group(
+    "hd209_final": Group(
         title="HD 209458b (Radiative Transfer)",
-        simulations=[k for k, v in EXPERIMENTS.items() if v.group in ["hd209"]],
+        simulations=["hd209_base", "hd209_rand_t100k_nf20_tau1e5_amp1e-2_sclht6"],
     ),
     "ctrl": Group(
         title="Control Experiments",
@@ -481,6 +495,52 @@ def common_kw_plt(diag, cubes, n_contours=7):
     return kw, contour_levels(vmin, vmax, n_contours)
 
 
+def freeze_layout(fig, n_draws=3):
+    """
+    Apply the layout of a figure and switch the layout engine off.
+
+    After this, the axes can be moved by hand. Nothing is done if the layout
+    has already been frozen.
+
+    Parameters
+    ----------
+    fig: matplotlib.figure.Figure
+        Figure with a layout engine.
+    n_draws: int, optional
+        Number of draws to let the layout settle (it depends on the previous one,
+        e.g. through cartopy gridline labels).
+    """
+    if isinstance(fig.get_layout_engine(), PlaceHolderLayoutEngine):
+        return
+    for _ in range(n_draws):
+        fig.canvas.draw()
+    fig.set_layout_engine("none")
+
+
+def centre_bottom_row(axs, ncols):
+    """
+    Centre the bottom row of a grid of panels, if it is not full.
+
+    This freezes the figure layout, so it should be called after everything has
+    been added to the figure. The size of the panels does not change.
+
+    Parameters
+    ----------
+    axs: sequence of matplotlib.axes.Axes
+        Axes of equal size, row by row, without the unused ones.
+    ncols: int
+        Number of columns in the grid.
+    """
+    n_last = len(axs) % ncols
+    if len(axs) <= ncols or n_last == 0:
+        return
+    freeze_layout(axs[0].figure)
+    col_step = axs[1].get_position().x0 - axs[0].get_position().x0
+    shift = 0.5 * (ncols - n_last) * col_step
+    for ax in axs[-n_last:]:
+        ax.set_position(ax.get_position().translated(shift, 0))
+
+
 def align_cbar_with_axes(cbar, axs, n_draws=3):
     """
     Freeze the figure layout and make a colour bar as tall as a group of axes.
@@ -502,9 +562,7 @@ def align_cbar_with_axes(cbar, axs, n_draws=3):
         e.g. through cartopy gridline labels).
     """
     fig = cbar.ax.figure
-    for _ in range(n_draws):
-        fig.canvas.draw()
-    fig.set_layout_engine("none")
+    freeze_layout(fig, n_draws)
     y0 = min(ax.get_position().y0 for ax in axs)
     y1 = max(ax.get_position().y1 for ax in axs)
     # The position includes the extensions: the colour bar is shrunk to fit them
@@ -554,6 +612,130 @@ def setup_longitude_axis(ax, which="x", pm180=False):
     """Label and limit a longitude axis, to -180...180 if `pm180` or 0...360."""
     getattr(ax, f"set_{which}label")("Longitude [deg]")
     getattr(ax, f"set_{which}lim")(*((-180, 180) if pm180 else (0, 360)))
+
+
+def format_lon(lon, _pos=None):
+    """Format a longitude (deg) within -180...180 as e.g. 60°W, 0° or 180°."""
+    suffix = "" if lon == 0 or abs(lon) == 180 else "E" if lon > 0 else "W"
+    return f"{abs(lon):.0f}°{suffix}"
+
+
+def format_lat(lat, _pos=None):
+    """Format a latitude (deg) as e.g. 30°S, 0° or 60°N."""
+    suffix = "" if lat == 0 else "N" if lat > 0 else "S"
+    return f"{abs(lat):.0f}°{suffix}"
+
+
+def setup_map(ax, xlabel="Longitude [deg]", *, lon_labels=True, lat_labels=True):
+    """Make a cartopy map global and add labelled gridlines, as small as possible.
+
+    Set `xlabel` to None to omit the longitude axis label.
+    """
+    ax.set_global()
+    ax.gridlines(
+        xlocs=LON_TICKS, ylocs=LAT_TICKS[1:-1], color="k", linewidth=0.25, alpha=0.5
+    )
+    if lon_labels:
+        # Fewer labels than lines, to not overlap at the bottom of small maps
+        ax.gridlines(
+            xlocs=[-120, 0, 120],
+            ylocs=[],
+            draw_labels={"bottom": "x"},
+            xformatter=FuncFormatter(format_lon),
+            xlabel_style={"size": "x-small"},
+            linewidth=0,
+        )
+    if lat_labels:
+        # By hand, because cartopy drops some of the labels. The equator
+        # is skipped, because its label would stick out the most.
+        lon_edge = ax.projection.proj4_params.get("lon_0", 0) - 180
+        for lat in LAT_TICKS[1:-1]:
+            if lat != 0:
+                ax.annotate(
+                    format_lat(lat),
+                    ax.projection.transform_point(lon_edge, lat, ccrs.PlateCarree()),
+                    xytext=(-2, 0),
+                    textcoords="offset points",
+                    ha="right",
+                    va="center",
+                    fontsize="x-small",
+                )
+    if xlabel:
+        ax.annotate(
+            xlabel,
+            (0.5, 0),
+            xycoords="axes fraction",
+            xytext=(0, -14 if lon_labels else -3),
+            textcoords="offset points",
+            ha="center",
+            va="top",
+            fontsize=plt.rcParams["axes.labelsize"],
+        )
+
+
+def plot_on_map(ax, lons, lats, data, method="pcolormesh", **kw_plt):
+    """Plot data given on a global lat-lon grid on a cartopy map.
+
+    `method` is the name of the plotting method of `ax`. Contours are closed
+    at the edge of the map by repeating the first longitude.
+    """
+    if method in ("contour", "contourf"):
+        data, lons = add_cyclic_point(data, coord=lons)
+    return getattr(ax, method)(lons, lats, data, transform=ccrs.PlateCarree(), **kw_plt)
+
+
+def stream_on_map(ax, u, v, model=lfric, regrid_shape=60, linewidth=None, **kw_plt):
+    """
+    Plot streamlines of the wind given on a lat-lon grid on a cartopy map.
+
+    Cartopy takes the angle of a vector in degrees of longitude and latitude,
+    so the zonal wind is first divided by cos(lat) to get the true direction
+    on the map, while keeping the wind speed.
+    The `streamplot()` of `GeoAxes` is bypassed, because it regrids the wind to
+    a grid too coarse for a global map.
+
+    `linewidth` is a number or an array on the grid of the wind.
+    """
+    lons, lats = (u.coord(i).points for i in (model.x, model.y))
+    u_deg = u.data / np.cos(np.deg2rad(lats))[:, None]
+    speed_deg = np.hypot(u_deg, v.data)
+    # No wind: keep it zero instead of dividing by zero
+    speed_ratio = np.hypot(u.data, v.data) / np.where(speed_deg == 0, 1, speed_deg)
+    scalars = [] if linewidth is None or np.isscalar(linewidth) else [linewidth]
+    x, y, u_map, v_map, *scalars = vector_scalar_to_grid(
+        ccrs.PlateCarree(),
+        ax.projection,
+        regrid_shape,
+        lons,
+        lats,
+        np.ma.filled(u_deg * speed_ratio, np.nan),
+        np.ma.filled(v.data * speed_ratio, np.nan),
+        *(np.ma.filled(i, np.nan) for i in scalars),
+        target_extent=ax.get_extent(ax.projection),
+    )
+    if scalars:
+        # There are no streamlines in the gaps, so the fill value does not matter
+        linewidth = np.nan_to_num(np.ma.filled(scalars[0], np.nan))
+    return Axes.streamplot(ax, x, y, u_map, v_map, linewidth=linewidth, **kw_plt)
+
+
+def fill_slot_with_map(ax, ax_above, ax_right):
+    """
+    Freeze the figure layout and enlarge a map to fill its part of the figure.
+
+    The layout engine reserves space for the axis labels of `ax_above`, which
+    the map does not need. The map is stretched over that space, while its
+    vertical extent is limited to that of `ax_right`.
+    """
+    fig = ax.figure
+    # Keep the map and its labels from affecting the size of other panels
+    ax.set_in_layout(False)
+    freeze_layout(fig, n_draws=2)
+    x0 = ax_above.get_tightbbox().transformed(fig.transFigure.inverted()).x0
+    x1 = ax_above.get_position().x1
+    pos = ax_right.get_position()
+    ax.set_position([x0, pos.y0, x1 - x0, pos.height])
+    ax.set_in_layout(True)
 
 
 def interp_to_levels_of(cube, target, model=lfric):
